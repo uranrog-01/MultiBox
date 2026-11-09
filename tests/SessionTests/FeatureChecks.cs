@@ -33,8 +33,14 @@ static class FeatureChecks
             "The different-account requirement picked the wrong apps.");
         Check(AppCompatibility.MasterIpcOverrideArgument(fixtureDirectory + "\\SessionFixture.exe", "abc") == null, "A non-Steam app received a master IPC override.");
         Check(AppCompatibility.MasterIpcOverrideArgument(fixtureDirectory + "\\steam.exe", "abc") == "-master_ipc_name_override=abc", "Steam's master IPC override argument was not built.");
+        Check(AppCompatibility.CanSandbox(fixtureDirectory + "\\steam.exe") && !AppCompatibility.CanSandbox(fixtureDirectory + "\\SessionFixture.exe"),
+            "Sandbox eligibility picked the wrong apps.");
+        Check(Sandboxie.BoxName("abc123") == "MultiBox_abc123", "The Sandboxie box name is not derived from the vault id.");
+        Check(Sandboxie.BuildArguments("Box1", @"C:\Program Files (x86)\Steam\steam.exe", "-silent") == "/box:Box1 \"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent",
+            "Sandboxie launch arguments lost the executable or its arguments.");
+        Check(Sandboxie.BuildArguments("Box1", @"C:\x\a.exe", "") == "/box:Box1 \"C:\\x\\a.exe\"", "Sandboxie launch arguments gained an empty tail.");
         Console.WriteLine("PASS Single-instance lock names match Tauri and known launcher mutexes; ordinary app mutexes are left alone.");
-        Console.WriteLine("PASS Steam is refused on the same account and its different-account launch overrides the master IPC name.");
+        Console.WriteLine("PASS Steam is refused on the same account, its different-account launch overrides the master IPC name, and Sandboxie can isolate its copy.");
 
         string token = Guid.NewGuid().ToString("N");
         string exe = Path.Combine(fixtureDirectory, "chrome-" + token + ".exe");

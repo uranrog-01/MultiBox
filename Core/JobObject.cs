@@ -63,6 +63,36 @@ namespace MultiBox.Core
             }
         }
 
+        /// <summary>
+        /// Adopts an already-running process into this job. Sandboxie starts its sandboxed processes
+        /// through its driver, outside the creator's job, so the session can only take them over after
+        /// they exist. The handle is opened with the rights assignment needs, which also works for a
+        /// sandboxed (foreign-token) process where <see cref="Process.Handle"/> would be denied.
+        /// </summary>
+        public bool Adopt(int processId)
+        {
+            if (_disposed || _handle == IntPtr.Zero) return false;
+            IntPtr handle = OpenProcess(ProcessSetQuota | ProcessTerminate | ProcessSetInformation, false, processId);
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                return NativeMethods.AssignProcessToJobObject(_handle, handle);
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        private const uint ProcessSetQuota = 0x0100;
+        private const uint ProcessTerminate = 0x0001;
+        private const uint ProcessSetInformation = 0x0020;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
     // Assign while suspended so even very fast child processes inherit this job.
     public Process Start(ProcessStartInfo info)
     {

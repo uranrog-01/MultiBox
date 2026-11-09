@@ -138,8 +138,9 @@ internal static class AppCompatibility
                       "through a machine-global named event, and its browser UI takes its Chromium cache from the " +
                       "Windows account itself - not from the environment, so no profile or Vault folder can move it. " +
                       "A second copy on this account would stay unresponsive, and even a first vaulted one would take " +
-                      "that cache away from your own Steam. A real second client needs a separate Windows account " +
-                      "(Different user... gives that copy its own master IPC name) or a separate Windows installation.";
+                      "that cache away from your own Steam. Install Sandboxie-Plus (MultiBox then runs the copy in an " +
+                      "isolated box with its own master IPC name) or use a separate Windows account (Different user...) " +
+                      "- a profile alone cannot do it.";
         return true;
     }
 
@@ -147,6 +148,10 @@ internal static class AppCompatibility
     public static bool RequiresDifferentAccount(string targetExe, out string explanation) =>
         PipeBrokeredSingleInstanceBlocked(targetExe, out explanation) ||
         SteamSingleInstanceBlocked(targetExe, out explanation);
+
+    /// <summary>True when Sandboxie's driver can isolate this app's same-account copy (Steam and similar).</summary>
+    public static bool CanSandbox(string targetExe) =>
+        SteamBootstrapApps.Contains(Path.GetFileName(targetExe).ToLowerInvariant());
 
     /// <summary>
     /// Steam bootstrap: the argument that detaches a copy from the machine-wide master handoff, so it

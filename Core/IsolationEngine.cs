@@ -214,10 +214,13 @@ namespace MultiBox.Core
                     // An app whose single-instance handoff cannot vary on this Windows account will swallow
                     // this launch (the copy hands its arguments to the open window and exits, or collides
                     // with the running copy's browser cache). Refuse with the explanation instead of the
-                    // confusing flash-and-close — unless a different Windows account was requested: the
-                    // Malwarebytes pipe name then embeds another user SID, and Steam additionally gets a
-                    // per-session master IPC name via -master_ipc_name_override.
-                    if (runAsUser == null && AppCompatibility.RequiresDifferentAccount(targetExe, out string brokerNote))
+                    // confusing flash-and-close — unless a different Windows account was requested (the
+                    // Malwarebytes pipe name then embeds another user SID; Steam gets a per-session master
+                    // IPC name), or Sandboxie-Plus is installed and its driver can isolate the copy.
+                    string brokerNote = string.Empty;
+                    bool needsOwnAccount = runAsUser == null && AppCompatibility.RequiresDifferentAccount(targetExe, out brokerNote);
+                    bool sandboxApp = needsOwnAccount && AppCompatibility.CanSandbox(targetExe) && Sandboxie.IsAvailable;
+                    if (needsOwnAccount && !sandboxApp)
                     {
                         errorMessage = brokerNote;
                         return false;
@@ -275,20 +278,66 @@ namespace MultiBox.Core
                     _profileMonitor?.Dispose();
                     _profileMonitor = new ProfileActivityMonitor(profile.Path, profile.Method, profile.Explicit);
 
+                    // Sandboxie (when installed): one box per session. Its driver gives the copy its own
+                    // browser cache and registry state on this Windows account — the only mechanism that
+                    // can separate Steam's fixed webhelper cache path without another account.
+                    string? sandboxBox = null;
+                    if (sandboxApp)
+                    {
+                        sandboxBox = Sandboxie.BoxName(_vault.VaultId);
+                        if (!Sandboxie.EnsureBox(sandboxBox, out string sandboxError))
+                        {
+                            errorMessage = "Sandboxie could not prepare an isolated copy. " + sandboxError;
+                            CleanupInternal(preserveExistingVault);
+                            return false;
+                        }
+                    }
+
                     // Neither this copy nor a normal copy of the app may capture the other's launches.
                     // A storefront-managed game also needs its client (Steam) running before the launch.
                     AppCompatibility.EnsureStorefrontRunning(targetExe);
                     var heldWindows = SingleInstanceLocks.PrepareLaunch(targetExe);
 
+                    ProcessStartInfo launchInfo = sandboxBox == null ? startInfo : Sandboxie.Wrap(startInfo, sandboxBox, targetExe);
+                    HashSet<int>? existedBefore = sandboxBox == null ? null : Sandboxie.PidsOf(targetExe);
+                    HashSet<int>? sandboxAdopted = sandboxBox == null ? null : [];
+                    DateTime launchedAt = DateTime.Now;
                     // Attach before the app runs so its children stay in this session.
                     try
                     {
-                        _process = CurrentAppRunAsUser == null
-                            ? _jobObject.Start(startInfo)
-                            : _jobObject.StartAs(startInfo, CurrentAppRunAsUser, CurrentAppRunAsDomain ?? ".", CurrentAppRunAsPassword ?? "");
+                        if (sandboxBox != null)
+                        {
+                            // Start.exe stays outside the session job: when it runs inside one, Sandboxie
+                            // starts its child in a way that can no longer be adopted afterwards (verified
+                            // live). The session takes the sandboxed processes over right after the start.
+                            _process = Process.Start(launchInfo);
+                        }
+                        else
+                        {
+                            _process = CurrentAppRunAsUser == null
+                                ? _jobObject.Start(launchInfo)
+                                : _jobObject.StartAs(launchInfo, CurrentAppRunAsUser, CurrentAppRunAsDomain ?? ".", CurrentAppRunAsPassword ?? "");
+                        }
                     }
                     catch { heldWindows.Restore(); throw; }
                     var job = _jobObject;
+
+                    // Sandboxie's driver starts the sandboxed process outside the creator's job, so the
+                    // session adopts it and its process tree after it exists.
+                    if (sandboxBox != null)
+                    {
+                        if (!Sandboxie.WaitAdoption(job, targetExe, existedBefore!, sandboxAdopted!, launchedAt, TimeSpan.FromSeconds(30)))
+                        {
+                            heldWindows.Restore();
+                            try { _process?.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                            Sandboxie.KillNewProcesses(targetExe, existedBefore!);
+                            errorMessage = $"{Path.GetFileName(targetExe)} did not start inside Sandboxie's box. Check Sandboxie's own messages, then try again.";
+                            CleanupInternal(preserveExistingVault);
+                            return false;
+                        }
+                        Sandboxie.WatchAdoption(job, targetExe, existedBefore!, sandboxAdopted!, launchedAt, () => State == SessionState.Running && !_isTerminating);
+                    }
+
                     SingleInstanceLocks.WatchSession(() => { try { return job.GetProcessIds(); } catch (Exception ex) when (ex is ObjectDisposedException or System.ComponentModel.Win32Exception or InvalidOperationException) { return []; } }, heldWindows, _vault.VaultId);
 
                     State = SessionState.Running;
