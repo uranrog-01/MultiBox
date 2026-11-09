@@ -43,6 +43,9 @@ namespace MultiBox.Core
         private DateTime _lastCpuMeasurementTime;
         private readonly object _lock = new();
         private bool _isTerminating;
+        private bool _helperAccountSession;
+        private string? _helperAppName;
+        private DateTime _helperStartedAt;
         private ProfileActivityMonitor? _profileMonitor;
         private string? _linkedProfileId;
         public ProfileCheck ProfileCheck => _profileMonitor?.Read() ?? new("unverified", "Profile unverified", "No app profile activity has been checked yet.", "Not started", "");
@@ -213,20 +216,19 @@ namespace MultiBox.Core
 
                     // An app whose single-instance handoff cannot vary on this Windows account will swallow
                     // this launch (the copy hands its arguments to the open window and exits, or collides
-                    // with the running copy's browser cache). Refuse with the explanation instead of the
-                    // confusing flash-and-close — unless a different Windows account was requested (the
-                    // Malwarebytes pipe name then embeds another user SID; Steam gets a per-session master
-                    // IPC name), or Sandboxie-Plus is installed and its driver can isolate the copy.
-                    // A lone Steam copy is not a second copy: it starts normally, exactly like the app's own
-                    // launcher, so its regular login state is kept and no box is created for it.
+                    // with the running copy's browser cache). For Steam and Malwarebytes, MultiBox starts
+                    // that second copy under its own helper Windows account instead: the app's lock name
+                    // then differs (another user SID), and Steam additionally gets a per-session master IPC
+                    // name. A lone copy is not a second copy: it starts normally, exactly like the app's own
+                    // launcher, so its regular login state is kept and the helper account is not touched.
                     string brokerNote = string.Empty;
-                    bool sandboxable = AppCompatibility.CanSandbox(targetExe);
-                    bool otherCopyRunning = sandboxable && Process.GetProcessesByName(Path.GetFileNameWithoutExtension(targetExe)).Length > 0;
+                    bool helperCapable = AppCompatibility.CanRunAsHelper(targetExe);
+                    bool otherCopyRunning = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(targetExe)).Length > 0;
                     bool blockedByOwnAccount = runAsUser == null &&
                         (AppCompatibility.PipeBrokeredSingleInstanceBlocked(targetExe, out brokerNote) ||
-                         (otherCopyRunning && AppCompatibility.SteamSingleInstanceBlocked(targetExe, out brokerNote)));
-                    bool sandboxApp = blockedByOwnAccount && sandboxable && Sandboxie.IsAvailable;
-                    if (blockedByOwnAccount && !sandboxApp)
+                         (helperCapable && otherCopyRunning && AppCompatibility.SteamSingleInstanceBlocked(targetExe, out brokerNote)));
+                    bool useHelperAccount = blockedByOwnAccount && helperCapable;
+                    if (blockedByOwnAccount && !useHelperAccount)
                     {
                         errorMessage = brokerNote;
                         return false;
@@ -282,10 +284,35 @@ namespace MultiBox.Core
                     if (!string.IsNullOrWhiteSpace(CurrentAppWorkingDirectory) && Directory.Exists(CurrentAppWorkingDirectory))
                         startInfo.WorkingDirectory = CurrentAppWorkingDirectory;
 
+                    // MultiBox's own helper Windows account: one standard local account, created once
+                    // behind a single administrator approval and reused for later copies. It is what
+                    // separates Steam's browser cache and Malwarebytes' SID-derived pipe name.
+                    if (useHelperAccount && CurrentAppRunAsUser == null)
+                    {
+                        if (!RunnerAccount.Ensure(out RunnerAccount.Info? runner, out string runnerError) || runner == null)
+                        {
+                            errorMessage = "A second copy needs MultiBox's helper Windows account. " + runnerError;
+                            CleanupInternal(preserveExistingVault);
+                            return false;
+                        }
+                        // One copy per app under the helper account: a second launch there would be handed
+                        // to the open window and exit, so say that instead of starting a dead session.
+                        if (RunnerAccount.ProcessIds(Path.GetFileName(targetExe)) is { Length: > 0 })
+                        {
+                            errorMessage = $"A second {Path.GetFileNameWithoutExtension(targetExe)} is already open under " +
+                                           "MultiBox's helper Windows account. Close that window first, then launch again.";
+                            CleanupInternal(preserveExistingVault);
+                            return false;
+                        }
+                        CurrentAppRunAsUser = runner.User;
+                        CurrentAppRunAsDomain = runner.Domain;
+                        CurrentAppRunAsPassword = runner.Password;
+                    }
+
                     // A copy that must not hand its launch to the running client gets its own master IPC
-                    // name: the sandboxed second Steam copy, and any different-account copy of it. A lone
+                    // name: the helper-account second copy, and any manual different-account copy. A lone
                     // copy keeps the default name, so it behaves exactly like the app's own launcher.
-                    if (sandboxApp || (sandboxable && CurrentAppRunAsUser != null))
+                    if (helperCapable && CurrentAppRunAsUser != null)
                     {
                         string? overrideArgument = AppCompatibility.MasterIpcOverrideArgument(targetExe, _vault.VaultId);
                         if (overrideArgument != null)
@@ -297,66 +324,27 @@ namespace MultiBox.Core
                     _profileMonitor?.Dispose();
                     _profileMonitor = new ProfileActivityMonitor(profile.Path, profile.Method, profile.Explicit);
 
-                    // Sandboxie (when installed): one box per session. Its driver gives the copy its own
-                    // browser cache and registry state on this Windows account — the only mechanism that
-                    // can separate Steam's fixed webhelper cache path without another account.
-                    string? sandboxBox = null;
-                    if (sandboxApp)
-                    {
-                        sandboxBox = Sandboxie.BoxName(_vault.VaultId);
-                        if (!Sandboxie.EnsureBox(sandboxBox, out string sandboxError))
-                        {
-                            errorMessage = "Sandboxie could not prepare an isolated copy. " + sandboxError;
-                            CleanupInternal(preserveExistingVault);
-                            return false;
-                        }
-                    }
+                    // A copy that runs as another Windows account can create its real window in a new
+                    // process (Malwarebytes' launcher does), which the job cannot contain. Track it by
+                    // name and start time as well, so the session follows the app the user sees.
+                    _helperAccountSession = helperCapable && CurrentAppRunAsUser != null;
+                    _helperAppName = _helperAccountSession ? Path.GetFileNameWithoutExtension(targetExe) : null;
+                    _helperStartedAt = DateTime.Now;
 
                     // Neither this copy nor a normal copy of the app may capture the other's launches.
                     // A storefront-managed game also needs its client (Steam) running before the launch.
                     AppCompatibility.EnsureStorefrontRunning(targetExe);
                     var heldWindows = SingleInstanceLocks.PrepareLaunch(targetExe);
 
-                    ProcessStartInfo launchInfo = sandboxBox == null ? startInfo : Sandboxie.Wrap(startInfo, sandboxBox, targetExe);
-                    HashSet<int>? existedBefore = sandboxBox == null ? null : Sandboxie.PidsOf(targetExe);
-                    HashSet<int>? sandboxAdopted = sandboxBox == null ? null : [];
-                    DateTime launchedAt = DateTime.Now;
                     // Attach before the app runs so its children stay in this session.
                     try
                     {
-                        if (sandboxBox != null)
-                        {
-                            // Start.exe stays outside the session job: when it runs inside one, Sandboxie
-                            // starts its child in a way that can no longer be adopted afterwards (verified
-                            // live). The session takes the sandboxed processes over right after the start.
-                            _process = Process.Start(launchInfo);
-                        }
-                        else
-                        {
-                            _process = CurrentAppRunAsUser == null
-                                ? _jobObject.Start(launchInfo)
-                                : _jobObject.StartAs(launchInfo, CurrentAppRunAsUser, CurrentAppRunAsDomain ?? ".", CurrentAppRunAsPassword ?? "");
-                        }
+                        _process = CurrentAppRunAsUser == null
+                            ? _jobObject.Start(startInfo)
+                            : _jobObject.StartAs(startInfo, CurrentAppRunAsUser, CurrentAppRunAsDomain ?? ".", CurrentAppRunAsPassword ?? "");
                     }
                     catch { heldWindows.Restore(); throw; }
                     var job = _jobObject;
-
-                    // Sandboxie's driver starts the sandboxed process outside the creator's job, so the
-                    // session adopts it and its process tree after it exists.
-                    if (sandboxBox != null)
-                    {
-                        if (!Sandboxie.WaitAdoption(job, targetExe, existedBefore!, sandboxAdopted!, launchedAt, TimeSpan.FromSeconds(30)))
-                        {
-                            heldWindows.Restore();
-                            try { _process?.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-                            Sandboxie.KillNewProcesses(targetExe, existedBefore!);
-                            errorMessage = $"{Path.GetFileName(targetExe)} did not start inside Sandboxie's box. Check Sandboxie's own messages, then try again.";
-                            CleanupInternal(preserveExistingVault);
-                            return false;
-                        }
-                        Sandboxie.WatchAdoption(job, targetExe, existedBefore!, sandboxAdopted!, launchedAt, () => State == SessionState.Running && !_isTerminating);
-                    }
-
                     SingleInstanceLocks.WatchSession(() => { try { return job.GetProcessIds(); } catch (Exception ex) when (ex is ObjectDisposedException or System.ComponentModel.Win32Exception or InvalidOperationException) { return []; } }, heldWindows, _vault.VaultId);
 
                     State = SessionState.Running;
@@ -508,7 +496,37 @@ namespace MultiBox.Core
 
         public int[] GetProcessIds()
         {
-            lock (_lock) return _jobObject?.GetProcessIds() ?? [];
+            lock (_lock) return TrackedProcessIds();
+        }
+
+        /// <summary>
+        /// The session's processes: the job's tree plus, for a copy running as another Windows account,
+        /// processes of the same executable started with or after the launch. Launchers such as
+        /// Malwarebytes' start the real UI as a new process outside the job, and cross-account
+        /// inspection is limited, so name and start time are the reliable signals.
+        /// </summary>
+        private int[] TrackedProcessIds()
+        {
+            int[] jobIds = _jobObject?.GetProcessIds() ?? [];
+            if (!_helperAccountSession || string.IsNullOrEmpty(_helperAppName)) return jobIds;
+            var ids = new List<int>(jobIds);
+            int[]? helperIds = RunnerAccount.ProcessIds(null);
+            if (helperIds != null)
+            {
+                foreach (int id in helperIds) if (!ids.Contains(id)) ids.Add(id);
+                return ids.ToArray();
+            }
+            foreach (var process in Process.GetProcessesByName(_helperAppName))
+            {
+                try
+                {
+                    if (process.StartTime < _helperStartedAt.AddSeconds(-5)) continue;
+                    if (!ids.Contains(process.Id)) ids.Add(process.Id);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
+                finally { process.Dispose(); }
+            }
+            return ids.ToArray();
         }
 
         private void PollTelemetry(object? state)
@@ -520,7 +538,7 @@ namespace MultiBox.Core
                 if (_jobObject == null || _isTerminating || State != SessionState.Running) return;
                 try
                 {
-                    var ids = _jobObject.GetProcessIds();
+                    var ids = TrackedProcessIds();
                     if (ids.Length == 0)
                     {
                         _telemetryTimer?.Dispose();
@@ -636,6 +654,17 @@ namespace MultiBox.Core
                         _process.Dispose();
                         _process = null;
                     }
+                    if (_helperAccountSession)
+                    {
+                        // The copy lives under the helper account; its app may refuse termination even to
+                        // its own user (Malwarebytes self-protection). Ask its windows to close and leave
+                        // the rest to the app's own lifetime.
+                        SessionWindows.RequestClose(TrackedProcessIds());
+                        var helperWait = Stopwatch.StartNew();
+                        while (helperWait.Elapsed < TimeSpan.FromSeconds(3) && TrackedProcessIds().Length > 0) Thread.Sleep(100);
+                    }
+                    _helperAccountSession = false;
+                    _helperAppName = null;
                     if (_linkedProfileId != null && _vault != null)
                     {
                         try { SaveBoxManager.SyncVaultToProfile(_linkedProfileId, _vault.RootPath); } catch { }
@@ -664,6 +693,8 @@ namespace MultiBox.Core
             if (!preserveVault) { _vault?.Dispose(); _vault = null; }
             _process?.Dispose();
             _process = null;
+            _helperAccountSession = false;
+            _helperAppName = null;
             State = preserveVault ? SessionState.Preserved : SessionState.Idle;
         }
 

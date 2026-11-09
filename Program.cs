@@ -55,6 +55,18 @@ static class Program
             return;
         }
 
+        // Elevated helper: create or update MultiBox's own runner account, then store its credentials.
+        if (args.Length == 2 && args[0] == "--provision-runner")
+        {
+            Environment.Exit(Core.RunnerAccount.ProvisionElevated(args[1]));
+        }
+
+        // Elevated helper: remove the runner account and its profile.
+        if (args.Length == 1 && args[0] == "--remove-runner")
+        {
+            Environment.Exit(Core.RunnerAccount.RemoveElevated());
+        }
+
         IntPtr existingWnd = FindWindow(null, "MultiBox");
         if (existingWnd != IntPtr.Zero)
         {

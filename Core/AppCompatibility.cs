@@ -129,10 +129,9 @@ internal static class AppCompatibility
         explanation = $"Steam allows {PipeBrokeredMarker}. Its second copy hands the launch to the open client " +
                       "through a machine-global named event, and its browser UI takes its Chromium cache from the " +
                       "Windows account itself - not from the environment, so no profile or Vault folder can move it. " +
-                      "A second copy on this account would stay unresponsive, and even a first vaulted one would take " +
-                      "that cache away from your own Steam. Install Sandboxie-Plus (MultiBox then runs the copy in an " +
-                      "isolated box with its own master IPC name) or use a separate Windows account (Different user...) " +
-                      "- a profile alone cannot do it.";
+                      "MultiBox starts that copy under its own helper Windows account instead: the copy gets a " +
+                      "different account SID, its own browser cache, its own Steam registry state and a per-session " +
+                      "master IPC name. A profile alone can still not do it.";
         return true;
     }
 
@@ -141,9 +140,17 @@ internal static class AppCompatibility
         PipeBrokeredSingleInstanceBlocked(targetExe, out explanation) ||
         SteamSingleInstanceBlocked(targetExe, out explanation);
 
-    /// <summary>True when Sandboxie's driver can isolate this app's same-account copy (Steam and similar).</summary>
-    public static bool CanSandbox(string targetExe) =>
-        SteamBootstrapApps.Contains(Path.GetFileName(targetExe).ToLowerInvariant());
+    /// <summary>
+    /// True when MultiBox's own helper Windows account can run this app's second copy. These apps derive
+    /// their single-instance state from the account (a SID-based pipe name, or a cache path taken from the
+    /// Windows profile), so a copy under the helper account gets distinct names and paths without any
+    /// third-party sandbox and without a manually created account.
+    /// </summary>
+    public static bool CanRunAsHelper(string targetExe)
+    {
+        string name = Path.GetFileName(targetExe).ToLowerInvariant();
+        return SteamBootstrapApps.Contains(name) || PipeBrokeredSingleInstanceApps.Contains(name);
+    }
 
     /// <summary>
     /// Steam bootstrap: the argument that detaches a copy from the machine-wide master handoff, so it
