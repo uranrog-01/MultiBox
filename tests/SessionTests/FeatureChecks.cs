@@ -72,7 +72,7 @@ static class FeatureChecks
             Check(string.Equals(Env(genericStart, "USERPROFILE"), envVault.UserProfile, StringComparison.OrdinalIgnoreCase),
                 "A non-Codex app lost its vaulted user profile.");
             var steamStart = (ProcessStartInfo)createStartInfo.Invoke(null, new object?[] { Path.Combine(fixtureDirectory, "steam.exe"), envVault, null })!;
-            Check(steamStart.Arguments.Contains("-master_ipc_name_override=" + envVault.VaultId), "A vaulted Steam launch did not override the master IPC name.");
+            Check(!steamStart.Arguments.Contains("master_ipc_name_override"), "A master IPC override was applied without an isolation decision.");
             Check(!genericStart.Arguments.Contains("master_ipc_name_override"), "A non-Steam app received a master IPC override.");
             Console.WriteLine("PASS Codex browses the real Windows profile while its account/session data stays in the vault.");
         }

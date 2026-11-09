@@ -47,14 +47,6 @@ internal static class AppCompatibility
             startInfo.Environment["WEBVIEW2_USER_DATA_FOLDER"] = Path.Combine(vault.LocalAppData, Path.GetFileName(targetExe) + ".WebView2");
 
         // Single-instance locks (Tauri and similar) are handled around the actual start by SingleInstanceLocks.
-
-        // Steam: detach this copy from the machine-wide master handoff so it starts on its own.
-        // Same-account launches are refused before this point; only a different-account launch reaches here.
-        string? masterOverride = MasterIpcOverrideArgument(targetExe, vault.VaultId);
-        if (masterOverride != null)
-            startInfo.Arguments = string.IsNullOrWhiteSpace(startInfo.Arguments)
-                ? masterOverride
-                : $"{startInfo.Arguments} {masterOverride}";
     }
 
     // Apps whose UI hands a second launch to the open window through a fixed, machine-global named pipe

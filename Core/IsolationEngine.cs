@@ -217,10 +217,16 @@ namespace MultiBox.Core
                     // confusing flash-and-close — unless a different Windows account was requested (the
                     // Malwarebytes pipe name then embeds another user SID; Steam gets a per-session master
                     // IPC name), or Sandboxie-Plus is installed and its driver can isolate the copy.
+                    // A lone Steam copy is not a second copy: it starts normally, exactly like the app's own
+                    // launcher, so its regular login state is kept and no box is created for it.
                     string brokerNote = string.Empty;
-                    bool needsOwnAccount = runAsUser == null && AppCompatibility.RequiresDifferentAccount(targetExe, out brokerNote);
-                    bool sandboxApp = needsOwnAccount && AppCompatibility.CanSandbox(targetExe) && Sandboxie.IsAvailable;
-                    if (needsOwnAccount && !sandboxApp)
+                    bool sandboxable = AppCompatibility.CanSandbox(targetExe);
+                    bool otherCopyRunning = sandboxable && Process.GetProcessesByName(Path.GetFileNameWithoutExtension(targetExe)).Length > 0;
+                    bool blockedByOwnAccount = runAsUser == null &&
+                        (AppCompatibility.PipeBrokeredSingleInstanceBlocked(targetExe, out brokerNote) ||
+                         (otherCopyRunning && AppCompatibility.SteamSingleInstanceBlocked(targetExe, out brokerNote)));
+                    bool sandboxApp = blockedByOwnAccount && sandboxable && Sandboxie.IsAvailable;
+                    if (blockedByOwnAccount && !sandboxApp)
                     {
                         errorMessage = brokerNote;
                         return false;
@@ -275,6 +281,19 @@ namespace MultiBox.Core
                             : $"{CurrentAppArguments} {startInfo.Arguments}";
                     if (!string.IsNullOrWhiteSpace(CurrentAppWorkingDirectory) && Directory.Exists(CurrentAppWorkingDirectory))
                         startInfo.WorkingDirectory = CurrentAppWorkingDirectory;
+
+                    // A copy that must not hand its launch to the running client gets its own master IPC
+                    // name: the sandboxed second Steam copy, and any different-account copy of it. A lone
+                    // copy keeps the default name, so it behaves exactly like the app's own launcher.
+                    if (sandboxApp || (sandboxable && CurrentAppRunAsUser != null))
+                    {
+                        string? overrideArgument = AppCompatibility.MasterIpcOverrideArgument(targetExe, _vault.VaultId);
+                        if (overrideArgument != null)
+                            startInfo.Arguments = string.IsNullOrWhiteSpace(startInfo.Arguments)
+                                ? overrideArgument
+                                : $"{startInfo.Arguments} {overrideArgument}";
+                    }
+
                     _profileMonitor?.Dispose();
                     _profileMonitor = new ProfileActivityMonitor(profile.Path, profile.Method, profile.Explicit);
 
