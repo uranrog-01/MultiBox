@@ -30,57 +30,108 @@ internal static class RunnerAccount
     internal sealed record Info(string User, string Domain, string Password);
 
     private static readonly object QueryLock = new();
-    private static readonly Dictionary<string, (DateTime At, int[]? Ids)> QueryCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (DateTime At, int[] Ids)> QueryCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> QueryRunning = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Process ids of <paramref name="exeName"/> running as the helper account, asked from a
-    /// tasklist started as that account (MultiBox's own non-elevated token cannot inspect another
-    /// user's processes). Cached for a few seconds; an empty array means none or the query failed.
+    /// Process ids of <paramref name="exeName"/> running as the helper account. The question is asked
+    /// from a tasklist started as that account (a non-elevated process cannot inspect another user's
+    /// handles), which can take seconds and must never block the caller: this returns the last answer
+    /// immediately and refreshes it in the background, with hard timeouts on the helper process.
     /// </summary>
-    public static int[]? ProcessIds(string? exeName)
+    public static int[] ProcessIds(string? exeName)
     {
+        string key = exeName ?? "*";
         lock (QueryLock)
         {
-            string key = exeName ?? "*";
-            if (QueryCache.TryGetValue(key, out var cached) && DateTime.UtcNow - cached.At < TimeSpan.FromSeconds(3))
-                return cached.Ids;
-            int[]? ids = QueryProcessIds(exeName);
-            QueryCache[key] = (DateTime.UtcNow, ids);
-            return ids;
+            if (!QueryCache.TryGetValue(key, out var cached)) cached = (DateTime.MinValue, []);
+            if (DateTime.UtcNow - cached.At >= TimeSpan.FromSeconds(5) && QueryRunning.Add(key))
+            {
+                _ = Task.Run(() =>
+                {
+                    int[] ids = [];
+                    try { ids = QueryProcessIds(exeName) ?? []; }
+                    catch (Exception) { ids = []; }
+                    finally
+                    {
+                        lock (QueryLock)
+                        {
+                            QueryCache[key] = (DateTime.UtcNow, ids);
+                            QueryRunning.Remove(key);
+                        }
+                    }
+                });
+            }
+            return cached.Ids;
+        }
+    }
+
+    /// <summary>
+    /// Waits briefly for a first answer; used once before a launch so the "already open" check is
+    /// accurate. Bounded to a couple of seconds and never touches the slow path itself.
+    /// </summary>
+    public static int[] ProcessIdsBlocking(string? exeName, int timeoutMs = 2500)
+    {
+        string key = exeName ?? "*";
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            int[] ids = ProcessIds(exeName);
+            lock (QueryLock)
+            {
+                if (QueryCache.TryGetValue(key, out var cached) && cached.At != DateTime.MinValue) return cached.Ids;
+            }
+            if (deadline.ElapsedMilliseconds >= timeoutMs) return ids;
+            Thread.Sleep(50);
         }
     }
 
     private static int[]? QueryProcessIds(string? exeName)
     {
-        if (!TryLoad(out Info? info) || info == null) return null;
+        if (!TryLoad(out Info? info) || info == null || string.IsNullOrEmpty(exeName)) return null;
         try
         {
+            // Windows offers no direct way for a non-elevated process to read another account's process
+            // list (tasklist hangs on user filters). PowerShell from System32 is readable by every
+            // account, so one short WMI query is run AS the helper account and only its own processes
+            // are printed.
+            string script =
+                "Get-CimInstance Win32_Process -Filter \"Name='" + exeName + "'\" | ForEach-Object { " +
+                "$o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; " +
+                "if ($o.User -eq '" + info.User + "') { Write-Output ($_.Name + '|' + $_.ProcessId) } }";
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
             var startInfo = new ProcessStartInfo
             {
-                FileName = Path.Combine(Environment.SystemDirectory, "tasklist.exe"),
-                Arguments = $"/FI \"USERNAME eq {info.User}\"" +
-                    (string.IsNullOrEmpty(exeName) ? string.Empty : $" /FI \"IMAGENAME eq {exeName}\"") +
-                    " /FO CSV /NH",
+                FileName = powershell,
+                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded,
                 UseShellExecute = false,
                 UserName = info.User,
                 Domain = info.Domain,
                 Password = ToSecure(info.Password),
-                LoadUserProfile = true,
+                LoadUserProfile = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             };
             using var process = Process.Start(startInfo);
             if (process == null) return null;
-            string output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(8000);
-            var ids = new List<int>();
-            foreach (string line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            var output = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(10000))
             {
-                string[] columns = line.Trim().Split(new[] { "\",\"" }, StringSplitOptions.None);
-                if (columns.Length < 2) continue;
-                string pid = columns[1].Trim('"').Trim();
-                if (int.TryParse(pid, out int value)) ids.Add(value);
+                try { process.Kill(true); } catch (Exception) { }
+                return null;
+            }
+            string text;
+            try { text = output.Wait(1000) ? output.Result : string.Empty; }
+            catch (AggregateException) { return null; }
+            var ids = new List<int>();
+            foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] parts = line.Trim().Split('|');
+                if (parts.Length < 2) continue;
+                if (!parts[0].Trim().Equals(exeName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (int.TryParse(parts[1].Trim(), out int value)) ids.Add(value);
             }
             return [.. ids];
         }

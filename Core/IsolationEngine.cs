@@ -297,7 +297,7 @@ namespace MultiBox.Core
                         }
                         // One copy per app under the helper account: a second launch there would be handed
                         // to the open window and exit, so say that instead of starting a dead session.
-                        if (RunnerAccount.ProcessIds(Path.GetFileName(targetExe)) is { Length: > 0 })
+                        if (RunnerAccount.ProcessIdsBlocking(Path.GetFileName(targetExe), 4500) is { Length: > 0 })
                         {
                             errorMessage = $"A second {Path.GetFileNameWithoutExtension(targetExe)} is already open under " +
                                            "MultiBox's helper Windows account. Close that window first, then launch again.";
@@ -510,12 +510,7 @@ namespace MultiBox.Core
             int[] jobIds = _jobObject?.GetProcessIds() ?? [];
             if (!_helperAccountSession || string.IsNullOrEmpty(_helperAppName)) return jobIds;
             var ids = new List<int>(jobIds);
-            int[]? helperIds = RunnerAccount.ProcessIds(null);
-            if (helperIds != null)
-            {
-                foreach (int id in helperIds) if (!ids.Contains(id)) ids.Add(id);
-                return ids.ToArray();
-            }
+            foreach (int id in RunnerAccount.ProcessIds(_helperAppName + ".exe")) if (!ids.Contains(id)) ids.Add(id);
             foreach (var process in Process.GetProcessesByName(_helperAppName))
             {
                 try
