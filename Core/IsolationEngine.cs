@@ -271,7 +271,7 @@ namespace MultiBox.Core
                     }
 
                     // 2. Create Job Object for atomic process-tree management
-                    _jobObject ??= new JobObject();
+                    _jobObject ??= new JobObject(useHelperAccount);
 
                     // 3-5. Environment redirection, engine profile flags and per-app fixes
                     var startInfo = CreateStartInfo(targetExe, _vault, out var profile);
@@ -307,6 +307,24 @@ namespace MultiBox.Core
                         CurrentAppRunAsUser = runner.User;
                         CurrentAppRunAsDomain = runner.Domain;
                         CurrentAppRunAsPassword = runner.Password;
+
+                        // The copy runs as another account, whose profile the Vault paths point outside
+                        // of. Give it that account's own profile environment instead: a Vault-based TEMP
+                        // or APPDATA is not writable there, and launchers such as Malwarebytes' exit
+                        // silently when their startup writes fail.
+                        string usersRoot = Path.GetDirectoryName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) ?? @"C:\Users";
+                        string helperProfile = Path.Combine(usersRoot, runner.User);
+                        startInfo.Environment["USERPROFILE"] = helperProfile;
+                        startInfo.Environment["APPDATA"] = Path.Combine(helperProfile, "AppData", "Roaming");
+                        startInfo.Environment["LOCALAPPDATA"] = Path.Combine(helperProfile, "AppData", "Local");
+                        startInfo.Environment["TEMP"] = Path.Combine(helperProfile, "AppData", "Local", "Temp");
+                        startInfo.Environment["TMP"] = Path.Combine(helperProfile, "AppData", "Local", "Temp");
+                        string? drive = Path.GetPathRoot(helperProfile);
+                        if (!string.IsNullOrEmpty(drive))
+                        {
+                            startInfo.Environment["HOMEDRIVE"] = drive.TrimEnd('\\');
+                            startInfo.Environment["HOMEPATH"] = helperProfile.Substring(drive.Length - 1);
+                        }
                     }
 
                     // A copy that must not hand its launch to the running client gets its own master IPC
@@ -536,6 +554,15 @@ namespace MultiBox.Core
                     var ids = TrackedProcessIds();
                     if (ids.Length == 0)
                     {
+                        // A copy running as another Windows account starts its real window through a
+                        // launcher (Malwarebytes' does). Give that handoff time before calling the
+                        // session ended, otherwise a normal launch looks like "nothing happens".
+                        if (_helperAccountSession && (DateTime.Now - _helperStartedAt).TotalSeconds < 25)
+                        {
+                            telemetry = null;
+                            paused = null;
+                            return;
+                        }
                         _telemetryTimer?.Dispose();
                         _telemetryTimer = null;
                         _process?.Dispose();

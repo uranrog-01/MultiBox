@@ -11,7 +11,7 @@ namespace MultiBox.Core
         private IntPtr _handle;
         private bool _disposed;
 
-        public JobObject()
+        public JobObject(bool allowBreakaway = false)
         {
             _handle = NativeMethods.CreateJobObject(IntPtr.Zero, null);
             if (_handle == IntPtr.Zero)
@@ -21,11 +21,16 @@ namespace MultiBox.Core
 
             // Configure the job object so all assigned processes and child processes
             // are terminated automatically when the handle is closed or explicitly terminated.
+            // A copy running as another Windows account may start its real window through a
+            // launcher that asks to leave the job (CreateProcess with CREATE_BREAKAWAY_FROM_JOB,
+            // as Malwarebytes' does); without this flag that request is refused and the launcher
+            // just exits, which looked like "nothing happens".
             var extendedInfo = new NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
             {
                 BasicLimitInformation = new NativeMethods.JOBOBJECT_BASIC_LIMIT_INFORMATION
                 {
-                    LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                                 (allowBreakaway ? NativeMethods.JOB_OBJECT_LIMIT_BREAKAWAY_OK : 0)
                 }
             };
 
