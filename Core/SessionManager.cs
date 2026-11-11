@@ -5,11 +5,22 @@ namespace MultiBox.Core;
 public sealed record SessionView(string Id, string AppName, string AppPath, int Instance, string State,
     bool IsBusy, int Pid, double RamMb, double CpuPercent, string Elapsed, string VaultPath,
     bool HasSnapshot, bool FromSavedProfile, string? Error, ProfileCheck? ProfileCheck = null, string? SavedProfileId = null, string? ProfileName = null,
-    string? DisplayName = null, string Color = "lime")
+    string? DisplayName = null, string Color = "lime", bool RunsAsHelperAccount = false)
 {
     public string DisplayLabel => string.IsNullOrEmpty(DisplayName)
         ? $"{System.IO.Path.GetFileNameWithoutExtension(AppName)} #{Instance}" + (ProfileName == null ? "" : $" · {ProfileName}")
         : $"{DisplayName} · {System.IO.Path.GetFileNameWithoutExtension(AppName)} #{Instance}";
+
+    /// <summary>
+    /// Plain statement of what a second copy of an app whose work happens in a machine-wide service can
+    /// and cannot separate. Malwarebytes runs every scan inside one MBAMService, so the windows are
+    /// independent but the scan is not; the UI shows this on such sessions instead of leaving users to
+    /// discover it. Null for ordinary apps and for a lone copy.
+    /// </summary>
+    public string? SharedServiceNote => RunsAsHelperAccount &&
+        System.IO.Path.GetFileName(AppName).Equals("Malwarebytes.exe", StringComparison.OrdinalIgnoreCase)
+            ? "This window is a second view of the same machine-wide MBAMService: scans and protection state are shared with your other Malwarebytes window."
+            : null;
 }
 public sealed record SessionWorkspace(long Revision, string? SelectedId, IReadOnlyList<SessionView> Sessions);
 
@@ -317,7 +328,8 @@ public sealed class SessionManager : IDisposable
         return new SessionView(entry.Id, entry.Name, entry.Path, entry.Instance, entry.State, entry.Busy,
             running ? t?.ProcessId ?? 0 : 0, running ? Math.Round((t?.MemoryBytes ?? 0) / 1048576.0, 1) : 0,
             running ? t?.CpuPercent ?? 0 : 0, t?.Elapsed.ToString(@"hh\:mm\:ss") ?? "00:00:00",
-            entry.VaultPath, SaveBoxManager.HasSnapshot(entry.Name), entry.FromSaved, entry.Error, entry.Engine.ProfileCheck, entry.ProfileId, entry.ProfileName, entry.DisplayName, entry.Color);
+            entry.VaultPath, SaveBoxManager.HasSnapshot(entry.Name), entry.FromSaved, entry.Error, entry.Engine.ProfileCheck, entry.ProfileId, entry.ProfileName, entry.DisplayName, entry.Color,
+            entry.Engine.RunsAsHelperAccount);
     }).ToArray());
     private void Publish()
     {

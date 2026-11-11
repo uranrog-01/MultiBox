@@ -44,6 +44,9 @@ namespace MultiBox.Core
         private readonly object _lock = new();
         private bool _isTerminating;
         private bool _helperAccountSession;
+
+        /// <summary>True while this session's copy runs under MultiBox's helper Windows account.</summary>
+        public bool RunsAsHelperAccount => _helperAccountSession;
         private string? _helperAppName;
         private DateTime _helperStartedAt;
         private ProfileActivityMonitor? _profileMonitor;

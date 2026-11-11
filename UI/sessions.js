@@ -136,6 +136,10 @@
       appSub.title = session.vaultPath;
       document.getElementById('hudModeText').textContent = session.fromSavedProfile ? 'SAVED COPY' : 'FRESH';
       document.getElementById('sessionError').textContent = session.error || '';
+      // A copy running under MultiBox's helper Windows account may share the app's machine-wide service
+      // (Malwarebytes scans live in one MBAMService); say so instead of letting it look like a bug.
+      const note = document.getElementById('sessionSharedService');
+      if (note) { note.textContent = session.sharedServiceNote || ''; note.style.display = session.sharedServiceNote ? '' : 'none'; }
     }
     const busy = !session || session.isBusy;
     window.MultiBoxProfiles?.renderCheck(session);
