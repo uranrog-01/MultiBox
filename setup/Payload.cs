@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MultiBox.Setup;
 
@@ -16,6 +18,35 @@ public sealed class PayloadFileEntry
 {
     public string? Path { get; set; }
     public long Bytes { get; set; }
+}
+
+/// <summary>
+/// Reads integral JSON numbers even when written in floating-point form (e.g.
+/// "120971510.0" from PowerShell 7's ConvertTo-Json). Older shipped setup
+/// manifests use that form, and System.Text.Json rejects it for Int64 by default.
+/// </summary>
+internal sealed class LenientInt64Converter : JsonConverter<long>
+{
+    public override long Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (reader.TryGetInt64(out long exact)) return exact;
+            if (reader.TryGetDecimal(out decimal decimalValue) &&
+                decimalValue == decimal.Truncate(decimalValue) &&
+                decimalValue >= long.MinValue && decimalValue <= long.MaxValue)
+                return (long)decimalValue;
+        }
+        else if (reader.TokenType == JsonTokenType.String &&
+                 long.TryParse(reader.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+        {
+            return parsed;
+        }
+        throw new JsonException("Expected an integer JSON value.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, long value, JsonSerializerOptions options)
+        => writer.WriteNumberValue(value);
 }
 
 /// <summary>Access to the embedded MultiBox application payload (produced by build-setup.ps1).</summary>
@@ -34,10 +65,13 @@ public static class Payload
         var asm = Assembly.GetExecutingAssembly();
         using Stream? stream = asm.GetManifestResourceStream(ManifestResourceName)
             ?? throw new InvalidOperationException("Payload manifest is not embedded in this build.");
-        var manifest = JsonSerializer.Deserialize<PayloadManifest>(stream, new JsonSerializerOptions
+        var options = new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true
-        }) ?? throw new InvalidOperationException("Payload manifest is empty or invalid.");
+        };
+        options.Converters.Add(new LenientInt64Converter());
+        var manifest = JsonSerializer.Deserialize<PayloadManifest>(stream, options)
+            ?? throw new InvalidOperationException("Payload manifest is empty or invalid.");
         return manifest;
     }
 

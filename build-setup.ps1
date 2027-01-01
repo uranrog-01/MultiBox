@@ -86,13 +86,17 @@ if (-not $SkipApp) {
     $files = @(Get-ChildItem $appStage -Recurse -File | ForEach-Object {
         [pscustomobject]@{
             path  = $_.FullName.Substring($stageRoot.Length).Replace('\', '/')
-            bytes = $_.Length
+            bytes = [long]$_.Length
         }
     })
+    # Measure-Object returns a Double even for a whole-number sum. PowerShell 7's
+    # ConvertTo-Json then writes it as "120971510.0", which System.Text.Json cannot
+    # read back into Int64. Cast explicitly so the manifest always holds integers.
+    $totalBytes = [long](($files | Measure-Object -Property bytes -Sum).Sum)
     $manifest = [pscustomobject]@{
         version    = $version
         generated  = (Get-Date).ToUniversalTime().ToString("o")
-        totalBytes = ($files | Measure-Object -Property bytes -Sum).Sum
+        totalBytes = $totalBytes
         files      = $files
     }
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $payloadJson -Encoding utf8
@@ -102,6 +106,15 @@ if (-not $SkipApp) {
 }
 else {
     Write-Host "[2/4] Payload archive already present." -ForegroundColor DarkYellow
+    # Repair a manifest left by an older PowerShell 7 build so -SkipApp still ships
+    # integer byte counts instead of floating-point values like 120971510.0.
+    if (Test-Path -LiteralPath $payloadJson)
+    {
+        $existing = Get-Content -LiteralPath $payloadJson -Raw | ConvertFrom-Json
+        $existing.totalBytes = [long]$existing.totalBytes
+        foreach ($file in $existing.files) { $file.bytes = [long]$file.bytes }
+        $existing | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $payloadJson -Encoding utf8
+    }
 }
 
 # ---------------------------------------------------------------- 3. setup executable
