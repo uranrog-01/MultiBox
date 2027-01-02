@@ -289,7 +289,8 @@ namespace MultiBox.Core
 
                     // MultiBox's own helper Windows account: one standard local account, created once
                     // behind a single administrator approval and reused for later copies. It is what
-                    // separates Steam's browser cache and Malwarebytes' SID-derived pipe name.
+                    // separates an account-bound single instance (Steam's browser cache, Malwarebytes'
+                    // SID-derived pipe name) from the copy the user already runs.
                     if (useHelperAccount && CurrentAppRunAsUser == null)
                     {
                         if (!RunnerAccount.Ensure(out RunnerAccount.Info? runner, out string runnerError) || runner == null)
@@ -299,8 +300,11 @@ namespace MultiBox.Core
                             return false;
                         }
                         // One copy per app under the helper account: a second launch there would be handed
-                        // to the open window and exit, so say that instead of starting a dead session.
-                        if (RunnerAccount.ProcessIdsBlocking(Path.GetFileName(targetExe), 4500) is { Length: > 0 })
+                        // to the open window and exit, so say that instead of starting a dead session. The
+                        // answer is verified against the live process table, so a stale cached pid can
+                        // never block a legitimate launch.
+                        if (RunnerAccount.ProcessIdsBlocking(Path.GetFileName(targetExe), 4500).Length > 0 &&
+                            RunnerAccount.IsRunningUnderHelper(Path.GetFileName(targetExe)))
                         {
                             errorMessage = $"A second {Path.GetFileNameWithoutExtension(targetExe)} is already open under " +
                                            "MultiBox's helper Windows account. Close that window first, then launch again.";
@@ -311,23 +315,18 @@ namespace MultiBox.Core
                         CurrentAppRunAsDomain = runner.Domain;
                         CurrentAppRunAsPassword = runner.Password;
 
-                        // The copy runs as another account, whose profile the Vault paths point outside
-                        // of. Give it that account's own profile environment instead: a Vault-based TEMP
-                        // or APPDATA is not writable there, and launchers such as Malwarebytes' exit
-                        // silently when their startup writes fail.
-                        string usersRoot = Path.GetDirectoryName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) ?? @"C:\Users";
-                        string helperProfile = Path.Combine(usersRoot, runner.User);
-                        startInfo.Environment["USERPROFILE"] = helperProfile;
-                        startInfo.Environment["APPDATA"] = Path.Combine(helperProfile, "AppData", "Roaming");
-                        startInfo.Environment["LOCALAPPDATA"] = Path.Combine(helperProfile, "AppData", "Local");
-                        startInfo.Environment["TEMP"] = Path.Combine(helperProfile, "AppData", "Local", "Temp");
-                        startInfo.Environment["TMP"] = Path.Combine(helperProfile, "AppData", "Local", "Temp");
-                        string? drive = Path.GetPathRoot(helperProfile);
-                        if (!string.IsNullOrEmpty(drive))
-                        {
-                            startInfo.Environment["HOMEDRIVE"] = drive.TrimEnd('\\');
-                            startInfo.Environment["HOMEPATH"] = helperProfile.Substring(drive.Length - 1);
-                        }
+                        // The copy runs as another account, so it needs write access to its Vault: grant
+                        // the helper account Modify on that one folder (no elevation needed). Its profile
+                        // then stays inside the Vault, exactly like every other session — SaveBox captures
+                        // it and End & wipe removes it. A helper account cannot write the vault without
+                        // this, and launchers such as Malwarebytes' exit silently when their startup
+                        // writes fail.
+                        RunnerAccount.GrantVaultAccess(_vault.RootPath);
+                        startInfo.Environment["USERPROFILE"] = _vault.UserProfile;
+                        startInfo.Environment["APPDATA"] = _vault.RoamingAppData;
+                        startInfo.Environment["LOCALAPPDATA"] = _vault.LocalAppData;
+                        startInfo.Environment["TEMP"] = _vault.TempDir;
+                        startInfo.Environment["TMP"] = _vault.TempDir;
                     }
 
                     // A copy that must not hand its launch to the running client gets its own master IPC
@@ -681,10 +680,12 @@ namespace MultiBox.Core
                     }
                     if (_helperAccountSession)
                     {
-                        // The copy lives under the helper account; its app may refuse termination even to
-                        // its own user (Malwarebytes self-protection). Ask its windows to close and leave
-                        // the rest to the app's own lifetime.
+                        // The copy lives under the helper account. A self-protected app (Malwarebytes)
+                        // refuses termination even for its own user and blocks cross-account window
+                        // messages, so the close request is issued from inside that account — otherwise
+                        // the window would outlive its session and block every later launch.
                         SessionWindows.RequestClose(TrackedProcessIds());
+                        RunnerAccount.CloseHelperCopies(_helperAppName + ".exe", 10000);
                         var helperWait = Stopwatch.StartNew();
                         while (helperWait.Elapsed < TimeSpan.FromSeconds(3) && TrackedProcessIds().Length > 0) Thread.Sleep(100);
                     }

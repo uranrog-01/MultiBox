@@ -29,15 +29,45 @@ internal static class RunnerAccount
 
     internal sealed record Info(string User, string Domain, string Password);
 
+    /// <summary>
+    /// Grants the helper account Modify on one Vault, so a copy running as that account can use the
+    /// Vault as its profile. The grant covers that single folder and its children and needs no
+    /// administrator approval: the current user owns the Vault and may change its own DACL.
+    /// </summary>
+    public static bool GrantVaultAccess(string root)
+    {
+        try
+        {
+            if (!Directory.Exists(root)) return false;
+            var directory = new DirectoryInfo(root);
+            System.Security.AccessControl.DirectorySecurity security = directory.GetAccessControl();
+            var rule = new System.Security.AccessControl.FileSystemAccessRule(
+                AccountName,
+                System.Security.AccessControl.FileSystemRights.Modify,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow);
+            security.AddAccessRule(rule);
+            directory.SetAccessControl(security);
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException or InvalidOperationException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
     private static readonly object QueryLock = new();
     private static readonly Dictionary<string, (DateTime At, int[] Ids)> QueryCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> QueryRunning = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Process ids of <paramref name="exeName"/> running as the helper account. The question is asked
-    /// from a tasklist started as that account (a non-elevated process cannot inspect another user's
-    /// handles), which can take seconds and must never block the caller: this returns the last answer
-    /// immediately and refreshes it in the background, with hard timeouts on the helper process.
+    /// from a short WMI query started as that account (a non-elevated process cannot inspect another
+    /// user's handles), which takes seconds and must never block the caller: this returns the last
+    /// answer immediately and refreshes it in the background, with hard timeouts on the helper process.
+    /// An answer that is too old to be trusted is reported as empty rather than as "still running":
+    /// a stale positive would block a legitimate launch, which is worse than one extra query.
     /// </summary>
     public static int[] ProcessIds(string? exeName)
     {
@@ -45,7 +75,8 @@ internal static class RunnerAccount
         lock (QueryLock)
         {
             if (!QueryCache.TryGetValue(key, out var cached)) cached = (DateTime.MinValue, []);
-            if (DateTime.UtcNow - cached.At >= TimeSpan.FromSeconds(5) && QueryRunning.Add(key))
+            bool fresh = DateTime.UtcNow - cached.At < QueryMaxAge;
+            if (!fresh && QueryRunning.Add(key))
             {
                 _ = Task.Run(() =>
                 {
@@ -62,9 +93,11 @@ internal static class RunnerAccount
                     }
                 });
             }
-            return cached.Ids;
+            return fresh ? cached.Ids : [];
         }
     }
+
+    private static readonly TimeSpan QueryMaxAge = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// Waits briefly for a first answer; used once before a launch so the "already open" check is
@@ -76,12 +109,16 @@ internal static class RunnerAccount
         var deadline = Stopwatch.StartNew();
         while (true)
         {
-            int[] ids = ProcessIds(exeName);
+            bool answered;
+            int[] ids;
             lock (QueryLock)
             {
-                if (QueryCache.TryGetValue(key, out var cached) && cached.At != DateTime.MinValue) return cached.Ids;
+                answered = QueryCache.TryGetValue(key, out var cached) && DateTime.UtcNow - cached.At < QueryMaxAge;
+                ids = answered ? QueryCache[key].Ids : [];
             }
+            if (answered) return ids;
             if (deadline.ElapsedMilliseconds >= timeoutMs) return ids;
+            ProcessIds(exeName); // starts the background refresh when none is running
             Thread.Sleep(50);
         }
     }
@@ -139,6 +176,118 @@ internal static class RunnerAccount
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Closes the helper account's copies of an app by asking from inside that account: a self-protected
+    /// app such as Malwarebytes refuses termination even for its own user, but honours a window close,
+    /// and cross-account window messages are blocked, so the request has to come from the helper account.
+    /// </summary>
+    public static bool CloseHelperCopies(string? exeName, int timeoutMs = 10000)
+    {
+        if (string.IsNullOrEmpty(exeName)) return true;
+        if (!TryLoad(out Info? info) || info == null) return false;
+        try
+        {
+            string exe = Path.Combine(AppContext.BaseDirectory, "MultiBox.exe");
+            if (!File.Exists(exe) || !IsAccessibleByHelper(exe)) return false;
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"--close-helper-copies \"{exeName}\" {timeoutMs}",
+                UseShellExecute = false,
+                UserName = info.User,
+                Domain = info.Domain,
+                Password = ToSecure(info.Password),
+                LoadUserProfile = false,
+                CreateNoWindow = true,
+            };
+            using var process = Process.Start(startInfo);
+            if (process == null) return false;
+            if (!process.WaitForExit(timeoutMs + 8000))
+            {
+                try { process.Kill(true); } catch (Exception) { }
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Runs as the helper account: asks its own copies to close and waits for them to exit.</summary>
+    public static int CloseOwnCopies(string exeName, int timeoutMs)
+    {
+        try
+        {
+            string stem = Path.GetFileNameWithoutExtension(exeName);
+            var processes = Process.GetProcessesByName(stem);
+            if (processes.Length == 0) return 0;
+            var ids = processes.Select(p => p.Id).ToArray();
+            foreach (var p in processes) p.Dispose();
+            SessionWindows.RequestClose(ids);
+            var wait = Stopwatch.StartNew();
+            while (wait.ElapsedMilliseconds < timeoutMs)
+            {
+                Thread.Sleep(150);
+                var remaining = Process.GetProcessesByName(stem);
+                bool anyAlive = false;
+                foreach (var p in remaining)
+                {
+                    try { if (!p.HasExited) anyAlive = true; }
+                    catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { anyAlive = true; }
+                    finally { p.Dispose(); }
+                }
+                if (!anyAlive) return 0;
+            }
+            return 3; // still running: a protected copy refused even the close request
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Security.SecurityException)
+        {
+            return 2;
+        }
+    }
+
+    /// <summary>
+    /// True when the helper account can execute a program file. The helper's own profile and the user's
+    /// profile folders are ACL-private, so only well-known machine locations qualify.
+    /// </summary>
+    public static bool IsAccessibleByHelper(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path);
+            string[] roots =
+            [
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            ];
+            return roots.Any(root => !string.IsNullOrEmpty(root) &&
+                full.StartsWith(Path.GetFullPath(root).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when a copy of <paramref name="exeName"/> really is running under the helper account right
+    /// now. A cached positive is only a hint: a launch is refused on this answer, so it is verified
+    /// against the live process table first - a stale entry must never block a legitimate launch.
+    /// </summary>
+    public static bool IsRunningUnderHelper(string exeName)
+    {
+        if (string.IsNullOrEmpty(exeName)) return false;
+        int[] cached = ProcessIds(exeName);
+        if (cached.Length == 0) return false;
+        var live = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exeName))
+            .Select(p => { int id = p.Id; p.Dispose(); return id; })
+            .ToHashSet();
+        return cached.Any(live.Contains);
     }
 
     private static System.Security.SecureString ToSecure(string text)
