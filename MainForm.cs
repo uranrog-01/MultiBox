@@ -616,8 +616,48 @@ namespace MultiBox
             return false;
         }
 
+        private async Task<bool> EnsureWebView2UnblockedAsync()
+        {
+            var blockers = WebView2Repair.DetectBlockers();
+            if (blockers.Count == 0) return true;
+
+            string details = string.Join("\n", blockers.Select(b => "• " + b.Kind + ": " + b.Detail));
+            var choice = MessageBox.Show(
+                "MultiBox detected a Windows restriction that prevents Microsoft Edge WebView2 from starting:\n\n" +
+                details +
+                "\n\nRepair it now? Windows will ask for administrator approval.",
+                "MultiBox - Repair WebView2",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+
+            if (choice != DialogResult.Yes) return false;
+
+            var (ok, error) = await Task.Run(() =>
+            {
+                bool repaired = WebView2Repair.TryRepair(out string repairError);
+                return (repaired, repairError);
+            });
+
+            if (ok) return true;
+
+            MessageBox.Show(
+                "MultiBox could not repair the WebView2 restriction automatically.\n\n" +
+                (string.IsNullOrWhiteSpace(error) ? "" : error + "\n\n") +
+                "Try running MultiBox as administrator once, or remove the blocking Windows restriction and open MultiBox again.",
+                "MultiBox - WebView2 Repair Failed",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return false;
+        }
+
         private async Task InitializeWebViewAsync()
         {
+            if (!await EnsureWebView2UnblockedAsync())
+            {
+                Application.Exit();
+                return;
+            }
+
             if (!EnsureWebView2RuntimeAvailable())
             {
                 Application.Exit();

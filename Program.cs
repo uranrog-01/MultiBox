@@ -67,6 +67,19 @@ static class Program
             Environment.Exit(Core.RunnerAccount.RemoveElevated());
         }
 
+        // Elevated helper: remove WebView2 runtime execution blockers (IFEO/SRP).
+        if (args.Length == 1 && args[0] == "--repair-webview2")
+        {
+            Environment.Exit(Core.WebView2Repair.RepairElevated());
+        }
+
+        // Runs AS the helper account: closes that account's copies of one app, then exits.
+        if (args.Length >= 2 && args[0] == "--close-helper-copies")
+        {
+            int timeout = args.Length >= 3 && int.TryParse(args[2], out int parsed) ? parsed : 10000;
+            Environment.Exit(Core.RunnerAccount.CloseOwnCopies(args[1], timeout));
+        }
+
         IntPtr existingWnd = FindWindow(null, "MultiBox");
         if (existingWnd != IntPtr.Zero)
         {
